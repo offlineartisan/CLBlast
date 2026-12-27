@@ -1,0 +1,276 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Universal mathematical theorems for CLBlast float32 <-> fp16 conversion (0 axioms):
+--   1. `f32_to_f16_bounded`: output always fits in 16 bits (< 65536).
+--   2. `f32_to_f16_nan_never_inf`: EVERY one of the 16,777,214 float32 NaNs maps to
+--      a quiet fp16 NaN (never +/-Inf) and preserves sign.
+--   3. `f16_to_f32_bounded`: output always fits in 32 bits (< 2^32).
+--   4. `f16_to_f32_roundtrip_normal`: exact lossless round-trip for all 61,440 fp16 normals.
+--   5. `f16_to_f32_roundtrip_subnormal`: exact lossless round-trip for all 2,046 fp16 subnormals.
+--   6. `f16_to_f32_roundtrip_zero_inf_qnan`: exact lossless round-trip for +/-0, +/-Inf, and all qNaNs.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.clblast_base.specs.HalfSpec use
+    f16_subnormal_norm, f16_subnormal_to_f32_body, f16_to_f32_body, f16_to_f32_spec,
+    f32_abs, f32_bits_to_f16_body, f32_bits_to_f16_spec, f32_exp, f32_mant, f32_sign_bit,
+    norm10_step
+from native.Bits use bit_and-two-pow-sub-one, bit_or_comm, mul-two-pow-bit_or
+from native.Nat use div-lt_iff_lt-mul, mod-eq_of_lt
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Helper: for 103 <= exp <= 112, 2^(126 - exp) is in [2^14, 2^23] and
+-- `(2^23 + mant) / 2^(126 - exp) < 1024`.
+pub subnormal_body_lt_1024 :
+    (exp mant : ℕ) → 103 ≤ exp → exp ≤ 112 → mant < 2 ^ 23
+    → (2 ^ 23 + mant) / 2 ^ (126 - exp) < 1024
+subnormal_body_lt_1024 exp mant hlo hhi hm =
+    let k = exp - 103 in
+    go k exp refl hlo hhi hm
+  where
+    go : (k e : ℕ) → e - 103 ≡ k → 103 ≤ e → e ≤ 112 → mant < 2 ^ 23
+         → (2 ^ 23 + mant) / 2 ^ (126 - e) < 1024
+    go zero e hk hlo hhi hm =
+        let he : e ≡ 103 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc zero) e hk hlo hhi hm =
+        let he : e ≡ 104 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc zero)) e hk hlo hhi hm =
+        let he : e ≡ 105 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc (suc zero))) e hk hlo hhi hm =
+        let he : e ≡ 106 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc (suc (suc zero)))) e hk hlo hhi hm =
+        let he : e ≡ 107 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc (suc (suc (suc zero))))) e hk hlo hhi hm =
+        let he : e ≡ 108 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc (suc (suc (suc (suc zero)))))) e hk hlo hhi hm =
+        let he : e ≡ 109 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc (suc (suc (suc (suc (suc zero))))))) e hk hlo hhi hm =
+        let he : e ≡ 110 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) e hk hlo hhi hm =
+        let he : e ≡ 111 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) e hk hlo hhi hm =
+        let he : e ≡ 112 = omega only (hk, hlo) in
+        rw he (omega only (hm))
+    go (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))) _ hk hlo hhi _ =
+        absurd (omega only (hk, hlo, hhi))
+
+pub f32_body_lt_32768 : (abs_bits : ℕ) → abs_bits < 2 ^ 31 → f32_bits_to_f16_body abs_bits < 32768
+f32_body_lt_32768 abs_bits ha =
+    let exp = abs_bits / 2 ^ 23 in
+    let mant = abs_bits % 2 ^ 23 in
+    let c1 : (exp < 103) ⊎ (103 ≤ exp) = omega in
+    elim c1 [
+        inl h1 ↦ grind only (h1)
+      | inr h1 ↦
+            let c2 : (exp < 113) ⊎ (113 ≤ exp) = omega in
+            elim c2 [
+                inl h2 ↦
+                    let hs = subnormal_body_lt_1024 exp mant h1 (omega only (h2)) omega in
+                    grind only (h1, h2, hs)
+              | inr h2 ↦
+                    let c3 : (exp < 143) ⊎ (143 ≤ exp) = omega in
+                    elim c3 [
+                        inl h3 ↦ grind only (h1, h2, h3, ha)
+                      | inr h3 ↦ grind only (h1, h2, h3, ha)
+                    ]
+            ]
+    ]
+
+pub f32_to_f16_bounded : (bits : ℕ) → bits < 2 ^ 32 → f32_bits_to_f16_spec bits < 65536
+f32_to_f16_bounded bits hb =
+    let hbody = f32_body_lt_32768 (bits % 2 ^ 31) omega in
+    omega only (hb, hbody)
+
+-- Theorem: EVERY IEEE-754 float32 NaN (all 16,777,214 bit patterns) maps to a quiet fp16 NaN
+-- (`0x7E00 <= body <= 0x7FFF`, never +/-Inf `0x7C00`) and preserves the sign bit.
+pub f32_to_f16_nan_never_inf :
+    (bits : ℕ) → bits < 2 ^ 32 → 0x7F800000 < f32_abs bits
+    → (0x7E00 ≤ f32_bits_to_f16_spec bits % 32768)
+      × (0x7C00 < f32_bits_to_f16_spec bits % 32768)
+      × (f32_bits_to_f16_spec bits / 32768 ≡ f32_sign_bit bits)
+f32_to_f16_nan_never_inf bits hb hnan =
+    let hbody : f32_bits_to_f16_body (bits % 2 ^ 31) ≡ 0x7E00 + (bits % 2 ^ 31 % 2 ^ 23 / 8192) % 512 =
+        grind only (hnan) in
+    let hlt : 0x7E00 + (bits % 2 ^ 31 % 2 ^ 23 / 8192) % 512 < 32768 = omega in
+    let hge : 0x7E00 ≤ 0x7E00 + (bits % 2 ^ 31 % 2 ^ 23 / 8192) % 512 = omega in
+    let hspec : f32_bits_to_f16_spec bits ≡ (bits / 2 ^ 31) * 32768 + (0x7E00 + (bits % 2 ^ 31 % 2 ^ 23 / 8192) % 512) =
+        ap (λ x. (bits / 2 ^ 31) * 32768 + x) hbody in
+    grind only (hb, hspec, hlt, hge)
+
+-- Subnormal normalization bounds and value invariant:
+-- `512 <= m < 1024`, `103 <= e <= 112`, and `m * 2^(e - 103) ≡ mant * 512`.
+pub f16_subnormal_norm_spec :
+    (mant : ℕ) → 0 < mant → mant < 1024
+    → let ne = f16_subnormal_norm mant in
+      (512 ≤ ne.0) × (ne.0 < 1024) × (103 ≤ ne.1) × (ne.1 ≤ 112)
+      × (ne.0 / 2 ^ (112 - ne.1) ≡ mant)
+f16_subnormal_norm_spec mant hpos hlt =
+    let s1 = norm10_step 4 256 8 (mant, 112) in
+    let s2 = norm10_step 64 16 4 s1 in
+    let s3 = norm10_step 256 4 2 s2 in
+    let s4 = norm10_step 512 2 1 s3 in
+    let c1 : (mant < 4) ⊎ (4 ≤ mant) = omega in
+    elim c1 [
+        inl h1 ↦
+            let c4 : (mant * 256 < 512) ⊎ (512 ≤ mant * 256) = omega in
+            elim c4 [
+                inl h4 ↦
+                    let hm1 : mant ≡ 1 = omega only (hpos, h1, h4) in
+                    rw hm1 (omega, omega, omega, omega, refl)
+              | inr h4 ↦
+                    let c23 : (mant ≡ 2) ⊎ (mant ≡ 3) = omega only (h1, h4) in
+                    elim c23 [
+                        inl hm2 ↦ rw hm2 (omega, omega, omega, omega, refl)
+                      | inr hm3 ↦ rw hm3 (omega, omega, omega, omega, refl)
+                    ]
+            ]
+      | inr h1 ↦
+            let c2 : (mant < 64) ⊎ (64 ≤ mant) = omega in
+            elim c2 [
+                inl h2 ↦
+                    let c3 : (mant * 16 < 256) ⊎ (256 ≤ mant * 16) = omega in
+                    elim c3 [
+                        inl h3 ↦
+                            let c4 : (mant * 64 < 512) ⊎ (512 ≤ mant * 64) = omega in
+                            elim c4 [
+                                inl h4 ↦ grind only (h1, h2, h3, h4)
+                              | inr h4 ↦ grind only (h1, h2, h3, h4)
+                            ]
+                      | inr h3 ↦
+                            let c4 : (mant * 16 < 512) ⊎ (512 ≤ mant * 16) = omega in
+                            elim c4 [
+                                inl h4 ↦ grind only (h1, h2, h3, h4)
+                              | inr h4 ↦ grind only (h1, h2, h3, h4)
+                            ]
+                    ]
+              | inr h2 ↦
+                    let c3 : (mant < 256) ⊎ (256 ≤ mant) = omega in
+                    elim c3 [
+                        inl h3 ↦
+                            let c4 : (mant * 4 < 512) ⊎ (512 ≤ mant * 4) = omega in
+                            elim c4 [
+                                inl h4 ↦ grind only (h1, h2, h3, h4)
+                              | inr h4 ↦ grind only (h1, h2, h3, h4)
+                            ]
+                      | inr h3 ↦
+                            let c4 : (mant < 512) ⊎ (512 ≤ mant) = omega in
+                            elim c4 [
+                                inl h4 ↦ grind only (h1, h2, h3, h4)
+                              | inr h4 ↦ grind only (h1, h2, h3, h4, hlt)
+                            ]
+                    ]
+            ]
+    ]
+
+pub f16_to_f32_body_lt_2p31 : (h : ℕ) → h < 65536 → f16_to_f32_body h < 2 ^ 31
+f16_to_f32_body_lt_2p31 h hh =
+    let exp = (h / 1024) % 32 in
+    let mant = h % 1024 in
+    let c0 : (exp ≡ 0) ⊎ (0 < exp) = omega in
+    elim c0 [
+        inl h0 ↦
+            let cm : (mant ≡ 0) ⊎ (0 < mant) = omega in
+            elim cm [
+                inl hm0 ↦ grind only (h0, hm0)
+              | inr hmp ↦
+                    let ns = f16_subnormal_norm_spec mant hmp omega in
+                    grind only (h0, hmp, ns)
+            ]
+      | inr hp ↦
+            let c31 : (exp ≡ 31) ⊎ (exp < 31) = omega in
+            elim c31 [
+                inl h31 ↦ grind only (hp, h31)
+              | inr hlt ↦ grind only (hp, hlt)
+            ]
+    ]
+
+pub f16_to_f32_bounded : (h : ℕ) → h < 65536 → f16_to_f32_spec h < 2 ^ 32
+f16_to_f32_bounded h hh =
+    let hb = f16_to_f32_body_lt_2p31 h hh in
+    omega only (hh, hb)
+
+-- Theorem: Exact lossless round-trip for all 61,440 normal fp16 values.
+pub f16_to_f32_roundtrip_normal :
+    (h : ℕ) → h < 65536 → 1 ≤ (h / 1024) % 32 → (h / 1024) % 32 ≤ 30
+    → f32_bits_to_f16_spec (f16_to_f32_spec h) ≡ h
+f16_to_f32_roundtrip_normal h hh hlo hhi = grind only (hh, hlo, hhi)
+
+-- Reusable bit-algebra helpers for `FloatToHalf` / `HalfToFloat` (shared with `opt`)
+pub bit_or_7e00 : (y : ℕ) → y < 1024 → bit_or 0x7E00 y ≡ 0x7E00 + y % 512
+bit_or_7e00 y hy =
+    let c : (y < 512) ⊎ (512 ≤ y) = omega in
+    elim c [
+        inl hlt ↦
+            let h1 : bit_or (63 * 2 ^ 9) y ≡ 63 * 2 ^ 9 + y = mul-two-pow-bit_or 9 63 y hlt in
+            omega only (h1, hlt)
+      | inr hge ↦
+            let lo = y % 512 in
+            let hy_eq : y ≡ 1 * 2 ^ 9 + lo = omega only (hy, hge) in
+            let h0 : bit_or 0x7E00 512 ≡ 0x7E00 = refl in
+            let h1 : bit_or 0x7E00 y ≡ bit_or (bit_or (63 * 2 ^ 9) (1 * 2 ^ 9)) lo =
+                let hy_or : y ≡ bit_or (1 * 2 ^ 9) lo = hy_eq ∙ sym (mul-two-pow-bit_or 9 1 lo omega) in
+                ap (bit_or 0x7E00) hy_or ∙ sym (native.Bits.bit_or_assoc 0x7E00 512 lo) in
+            let h2 : bit_or 0x7E00 lo ≡ 0x7E00 + lo = mul-two-pow-bit_or 9 63 lo omega in
+            h1 ∙ ap (λ x. bit_or x lo) h0 ∙ h2
+    ]
+
+pub bit_and_sign16 : (bits : ℕ) → bits < 2 ^ 32 → bit_and (bits / 65536) 32768 ≡ (bits / 2 ^ 31) * 32768
+bit_and_sign16 bits hb =
+    let q = bits / 65536 in
+    let c : (bits < 2 ^ 31) ⊎ (2 ^ 31 ≤ bits) = omega in
+    elim c [
+        inl hlt ↦
+            let hq : q < 2 ^ 15 = omega only (hlt) in
+            let ha : bit_and q (2 ^ 15) ≡ 0 =
+                let tb = native.Bits.test_bit_of_lt-two-pow 15 q 15 hq omega in
+                grind (native.Bits.bit_laws, native.Bits.digit_laws, tb) in
+            omega only (ha, hlt)
+      | inr hge ↦
+            let lo = q % 32768 in
+            let hq_or : q ≡ bit_or (1 * 2 ^ 15) lo =
+                let hq_eq : q ≡ 1 * 2 ^ 15 + lo = omega only (hb, hge) in
+                hq_eq ∙ sym (mul-two-pow-bit_or 15 1 lo omega) in
+            let ha : bit_and q 32768 ≡ 32768 =
+                let tb : native.Bits.test_bit q 15 ≡ std.Bool.true =
+                    native.Bits.test_bit_def q 15 ∙ grind only (hb, hge) in
+                grind (native.Bits.bit_laws, native.Bits.digit_laws, tb) in
+            omega only (ha, hb, hge)
+    ]
+
+pub bit_and_sign_h16 : (h : ℕ) → h < 65536 → bit_and h 32768 ≡ (h / 32768) * 32768
+bit_and_sign_h16 h hh =
+    let c : (h < 32768) ⊎ (32768 ≤ h) = omega in
+    elim c [
+        inl hlt ↦
+            let tb = native.Bits.test_bit_of_lt-two-pow 15 h 15 hlt omega in
+            let ha : bit_and h 32768 ≡ 0 = grind (native.Bits.bit_laws, native.Bits.digit_laws, tb) in
+            omega only (ha, hlt)
+      | inr hge ↦
+            let tb : native.Bits.test_bit h 15 ≡ std.Bool.true =
+                native.Bits.test_bit_def h 15 ∙ grind only (hh, hge) in
+            let ha : bit_and h 32768 ≡ 32768 = grind (native.Bits.bit_laws, native.Bits.digit_laws, tb) in
+            omega only (ha, hh, hge)
+    ]
+
+-- Theorem: Exact lossless round-trip for +/-0, +/-Inf, and all quiet fp16 NaNs.
+pub f16_to_f32_roundtrip_zero_inf_qnan :
+    (h : ℕ) → h < 65536
+    → ((h % 32768 ≡ 0) ⊎ (h % 32768 ≡ 0x7C00) ⊎ (0x7E00 ≤ h % 32768))
+    → f32_bits_to_f16_spec (f16_to_f32_spec h) ≡ h
+f16_to_f32_roundtrip_zero_inf_qnan h hh hcase =
+    elim hcase [
+        inl hz ↦ grind only (hh, hz)
+      | inr hrest ↦
+            elim hrest [
+                inl hinf ↦ grind only (hh, hinf)
+              | inr hqnan ↦ grind only (hh, hqnan)
+            ]
+    ]

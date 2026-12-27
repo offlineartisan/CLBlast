@@ -1,0 +1,448 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.clblast_base.specs.Properties use
+    bit_and_sign16, bit_and_sign_h16, bit_or_7e00, f16_subnormal_norm_spec,
+    f16_to_f32_body_lt_2p31, f32_body_lt_32768, f32_to_f16_bounded
+from Rattle.clblast_opt.crate.needs use
+    float_bits_to_half_u32x8-returns-goal, float_to_half_batch_opt-main-preserved-goal,
+    half_to_float_batch_opt-main-preserved-goal, half_to_float_bits_u16x8-returns-goal
+from Rattle.clblast_opt.specs use
+    f16_subnormal_norm, f16_subnormal_to_f32_body, f16_to_f32_body, f16_to_f32_spec,
+    f32_abs, f32_bits_to_f16_body, f32_bits_to_f16_spec, f32_exp, f32_mant, f32_sign_bit,
+    norm10_step
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Numbers.Simd use select_lanes, u16, u32
+from Rattle.dsp_core.specs.Lemmas.IntSimdLanes use
+    cast_u16_to_u32_lane, mask_len8, simd_u_eq, u32_add_lane_exact, u32_sub_lane_exact,
+    u_cmp_lane, u_select_lane
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use get_or-map-lt, get_or_replicate, u_bin_lane, u_splat_lane
+from RattleIntegers.Proofs.Integer use integers
+from native.Bits use bit_and-two-pow-sub-one, mul-two-pow-bit_or
+from native.Bool use eqb, ltb
+from native.List use elements, get_elem?, get_elem?-eq-get_or, get_or, length, lengths, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, map, zip_with
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+-- Helper: extract range `< bound` for one lane of a `LanesInRange` vector
+-- (`known.ranges.bits-lanes` gives `get_elem? xs l ≡ some v → v < 2^32`).
+-- For `u32 -> u16` cast when lane < 65536:
+cast_u32_to_u16_lane :
+    (a r : List ℕ) (l : ℕ)
+    → r ≡ map (λ x. u16.from_number (u32.to_number x)) a
+    → l < length a → get_or a l 0 < 65536
+    → get_or r l 0 ≡ get_or a l 0
+cast_u32_to_u16_lane a r l hr hl ha =
+    let h1 : get_or r l 0 ≡ u16.from_number (u32.to_number (get_or a l 0)) =
+        ap (λ xs. get_or xs l 0) hr ∙ get_or-map-lt (λ x. u16.from_number (u32.to_number x)) a l 0 0 hl in
+    grind (h1, ha, integers)
+
+-- ============================================================================
+-- 1. 8-wide AVX2 FloatToHalf (`float_bits_to_half_u32x8`)
+-- ============================================================================
+
+pub float_bits_to_half_u32x8-returns {𝓁} : float_bits_to_half_u32x8-returns-goal {𝓁}
+float_bits_to_half_u32x8-returns known l hl =
+    let bits = get_or known.args.bits l 0 in
+    let hbits_lt : bits < 2 ^ 32 = known.ranges.bits-lanes l hl in
+    -- sign = (bits >> 16) & 0x8000
+    let h_sp16 = u_splat_lane 8 16 l known.splat.result known.splat.ensures.value hl in
+    let h_shr16 = u_bin_lane u32.shr known.args.bits known.splat.result known.shr.result l
+        known.shr.ensures.value (omega only (known.ranges.bits-length, hl)) (omega only (known.splat.range-length, hl)) in
+    let h_sp8000 = u_splat_lane 8 0x8000 l known.splat-2.result known.splat-2.ensures.value hl in
+    let h_sign_raw = u_bin_lane u32.and known.shr.result known.splat-2.result known.bitand-sign.result l
+        known.bitand-sign.ensures.value (omega only (known.shr.range-length, hl)) (omega only (known.splat-2.range-length, hl)) in
+    let h_sign : get_or known.bitand-sign.result l 0 ≡ (bits / 2 ^ 31) * 32768 =
+        grind only (h_sign_raw, h_shr16, h_sp16, h_sp8000) ∙ bit_and_sign16 bits hbits_lt in
+    -- abs_bits = bits & 0x7FFFFFFF
+    let h_sp7f = u_splat_lane 8 0x7FFFFFFF l known.splat-3.result known.splat-3.ensures.value hl in
+    let h_abs_raw = u_bin_lane u32.and known.args.bits known.splat-3.result known.bitand-abs_bits.result l
+        known.bitand-abs_bits.ensures.value (omega only (known.ranges.bits-length, hl)) (omega only (known.splat-3.range-length, hl)) in
+    let h_abs : get_or known.bitand-abs_bits.result l 0 ≡ bits % 2 ^ 31 =
+        grind only (h_abs_raw, h_sp7f) ∙ bit_and-two-pow-sub-one 31 bits in
+    let abs_b = bits % 2 ^ 31 in
+    -- exp = abs_bits >> 23
+    let h_sp23 = u_splat_lane 8 23 l known.splat-4.result known.splat-4.ensures.value hl in
+    let h_exp_raw = u_bin_lane u32.shr known.bitand-abs_bits.result known.splat-4.result known.shr-exp.result l
+        known.shr-exp.ensures.value (omega only (known.bitand-abs_bits.range-length, hl)) (omega only (known.splat-4.range-length, hl)) in
+    let h_exp : get_or known.shr-exp.result l 0 ≡ abs_b / 2 ^ 23 =
+        grind only (h_exp_raw, h_sp23, h_abs) in
+    let exp = abs_b / 2 ^ 23 in
+    -- mant = abs_bits & 0x007FFFFF
+    let h_spm = u_splat_lane 8 0x007FFFFF l known.splat-5.result known.splat-5.ensures.value hl in
+    let h_mant_raw = u_bin_lane u32.and known.bitand-abs_bits.result known.splat-5.result known.bitand-mant.result l
+        known.bitand-mant.ensures.value (omega only (known.bitand-abs_bits.range-length, hl)) (omega only (known.splat-5.range-length, hl)) in
+    let h_mant : get_or known.bitand-mant.result l 0 ≡ abs_b % 2 ^ 23 =
+        grind only (h_mant_raw, h_spm, h_abs) ∙ bit_and-two-pow-sub-one 23 abs_b in
+    let mant = abs_b % 2 ^ 23 in
+    -- clamped_exp = min(max(exp, 102), 112), sub_shift = 126 - clamped_exp
+    let h_sp102 = u_splat_lane 8 102 l known.splat-6.result known.splat-6.ensures.value hl in
+    let h_max = u_bin_lane u32.max known.shr-exp.result known.splat-6.result known.simd_max.result l
+        known.simd_max.ensures.value (omega only (known.shr-exp.range-length, hl)) (omega only (known.splat-6.range-length, hl)) in
+    let h_sp112 = u_splat_lane 8 112 l known.splat-7.result known.splat-7.ensures.value hl in
+    let h_clamped = u_bin_lane u32.min known.simd_max.result known.splat-7.result known.simd_min-clamped_exp.result l
+        known.simd_min-clamped_exp.ensures.value (omega only (known.simd_max.range-length, hl)) (omega only (known.splat-7.range-length, hl)) in
+    let h_sp126 = u_splat_lane 8 126 l known.splat-8.result known.splat-8.ensures.value hl in
+    let h_sub_shift = u32_sub_lane_exact known.splat-8.result known.simd_min-clamped_exp.result known.sub-sub_shift.result l
+        known.sub-sub_shift.ensures.value
+        (omega only (known.splat-8.range-length, hl))
+        (omega only (known.simd_min-clamped_exp.range-length, hl))
+        (grind only (h_clamped, h_sp112, h_sp126))
+        (omega only (h_sp126)) in
+    -- sub_val = (0x800000 | mant) >> sub_shift
+    let h_sp80 = u_splat_lane 8 0x00800000 l known.splat-9.result known.splat-9.ensures.value hl in
+    let h_or_m = u_bin_lane u32.or known.splat-9.result known.bitand-mant.result known.bitor.result l
+        known.bitor.ensures.value (omega only (known.splat-9.range-length, hl)) (omega only (known.bitand-mant.range-length, hl)) in
+    let h_or_m_eq : get_or known.bitor.result l 0 ≡ 2 ^ 23 + mant =
+        grind only (h_or_m, h_sp80, h_mant) ∙ mul-two-pow-bit_or 23 1 mant omega in
+    let h_sub_val = u_bin_lane u32.shr known.bitor.result known.sub-sub_shift.result known.shr-sub_val.result l
+        known.shr-sub_val.ensures.value (omega only (known.bitor.range-length, hl)) (omega only (known.sub-sub_shift.range-length, hl)) in
+    -- norm_val = (abs_bits - 0x38000000) >> 13
+    let h_sp38 = u_splat_lane 8 0x38000000 l known.splat-10.result known.splat-10.ensures.value hl in
+    let h_sub_n = u_bin_lane u32.sub known.bitand-abs_bits.result known.splat-10.result known.sub.result l
+        known.sub.ensures.value (omega only (known.bitand-abs_bits.range-length, hl)) (omega only (known.splat-10.range-length, hl)) in
+    let h_sp13a = u_splat_lane 8 13 l known.splat-11.result known.splat-11.ensures.value hl in
+    let h_norm_val = u_bin_lane u32.shr known.sub.result known.splat-11.result known.shr-norm_val.result l
+        known.shr-norm_val.ensures.value (omega only (known.sub.range-length, hl)) (omega only (known.splat-11.range-length, hl)) in
+    -- is_nan, nan_val, inf_nan
+    let h_sp7f8 = u_splat_lane 8 0x7F800000 l known.splat-12.result known.splat-12.ensures.value hl in
+    let h_isnan = u_cmp_lane u32.lt known.splat-12.result known.bitand-abs_bits.result known.simd_lt-is_nan.result l
+        known.simd_lt-is_nan.ensures.value (omega only (known.splat-12.range-length, hl)) (omega only (known.bitand-abs_bits.range-length, hl)) in
+    let h_sp7e = u_splat_lane 8 0x7E00 l known.splat-13.result known.splat-13.ensures.value hl in
+    let h_sp13b = u_splat_lane 8 13 l known.splat-14.result known.splat-14.ensures.value hl in
+    let h_mshr = u_bin_lane u32.shr known.bitand-mant.result known.splat-14.result known.shr-2.result l
+        known.shr-2.ensures.value (omega only (known.bitand-mant.range-length, hl)) (omega only (known.splat-14.range-length, hl)) in
+    let h_nan_raw = u_bin_lane u32.or known.splat-13.result known.shr-2.result known.bitor-nan_val.result l
+        known.bitor-nan_val.ensures.value (omega only (known.splat-13.range-length, hl)) (omega only (known.shr-2.range-length, hl)) in
+    let h_nan_val : get_or known.bitor-nan_val.result l 0 ≡ 0x7E00 + (mant / 8192) % 512 =
+        grind only (h_nan_raw, h_sp7e, h_mshr, h_sp13b, h_mant) ∙ bit_or_7e00 (mant / 8192) omega in
+    let h_sp7c = u_splat_lane 8 0x7C00 l known.splat-15.result known.splat-15.ensures.value hl in
+    let h_inf_nan = u_select_lane known.simd_lt-is_nan.result known.bitor-nan_val.result known.splat-15.result known.select-inf_nan.result l
+        known.select-inf_nan.ensures.value
+        (mask_len8 u32.lt known.splat-12.result known.bitand-abs_bits.result known.simd_lt-is_nan.result l
+            known.simd_lt-is_nan.ensures.value known.splat-12.range-length known.bitand-abs_bits.range-length hl)
+        (omega only (known.bitor-nan_val.range-length, hl))
+        (omega only (known.splat-15.range-length, hl)) in
+    -- fin_val = (abs_bits < 0x38800000) ? sub_val : norm_val
+    let h_sp388 = u_splat_lane 8 0x38800000 l known.splat-16.result known.splat-16.ensures.value hl in
+    let h_lt388 = u_cmp_lane u32.lt known.bitand-abs_bits.result known.splat-16.result known.simd_lt.result l
+        known.simd_lt.ensures.value (omega only (known.bitand-abs_bits.range-length, hl)) (omega only (known.splat-16.range-length, hl)) in
+    let h_fin_val = u_select_lane known.simd_lt.result known.shr-sub_val.result known.shr-norm_val.result known.select-fin_val.result l
+        known.select-fin_val.ensures.value
+        (mask_len8 u32.lt known.bitand-abs_bits.result known.splat-16.result known.simd_lt.result l
+            known.simd_lt.ensures.value known.bitand-abs_bits.range-length known.splat-16.range-length hl)
+        (omega only (known.shr-sub_val.range-length, hl))
+        (omega only (known.shr-norm_val.range-length, hl)) in
+    -- body = (abs_bits < 0x47800000) ? fin_val : inf_nan
+    let h_sp478 = u_splat_lane 8 0x47800000 l known.splat-17.result known.splat-17.ensures.value hl in
+    let h_lt478 = u_cmp_lane u32.lt known.bitand-abs_bits.result known.splat-17.result known.simd_lt-2.result l
+        known.simd_lt-2.ensures.value (omega only (known.bitand-abs_bits.range-length, hl)) (omega only (known.splat-17.range-length, hl)) in
+    let h_body_sel = u_select_lane known.simd_lt-2.result known.select-fin_val.result known.select-inf_nan.result known.select-body.result l
+        known.select-body.ensures.value
+        (mask_len8 u32.lt known.bitand-abs_bits.result known.splat-17.result known.simd_lt-2.result l
+            known.simd_lt-2.ensures.value known.bitand-abs_bits.range-length known.splat-17.range-length hl)
+        (omega only (known.select-fin_val.range-length, hl))
+        (omega only (known.select-inf_nan.range-length, hl)) in
+    -- Prove body lane ≡ f32_bits_to_f16_body abs_b by 4 regime cases
+    let h_body : get_or known.select-body.result l 0 ≡ f32_bits_to_f16_body abs_b =
+        let c1 : (exp < 103) ⊎ (103 ≤ exp) = omega in
+        elim c1 [
+            inl h1 ↦
+                let hcl : get_or known.sub-sub_shift.result l 0 ≡ 24 =
+                    grind only (h_sub_shift, h_sp126, h_clamped, h_sp112, h_max, h_sp102, h_exp, h1) in
+                let hsv : get_or known.shr-sub_val.result l 0 ≡ 0 =
+                    let hdiv : (2 ^ 23 + mant) / 2 ^ 24 ≡ 0 = omega in
+                    grind only (h_sub_val, h_or_m_eq, hcl, hdiv) in
+                grind only (h_body_sel, h_lt478, h_sp478, h_fin_val, h_lt388, h_sp388, h_abs, hsv, h1)
+          | inr h1 ↦
+                let c2 : (exp < 113) ⊎ (113 ≤ exp) = omega in
+                elim c2 [
+                    inl h2 ↦
+                        let hcl : get_or known.sub-sub_shift.result l 0 ≡ 126 - exp =
+                            grind only (h_sub_shift, h_sp126, h_clamped, h_sp112, h_max, h_sp102, h_exp, h1, h2) in
+                        let hmod32 : (126 - exp) % 32 ≡ 126 - exp = omega only (h1, h2) in
+                        let hsv : get_or known.shr-sub_val.result l 0 ≡ (2 ^ 23 + mant) / 2 ^ (126 - exp) =
+                            grind only (h_sub_val, h_or_m_eq, hcl, hmod32) in
+                        grind only (h_body_sel, h_lt478, h_sp478, h_fin_val, h_lt388, h_sp388, h_abs, hsv, h1, h2)
+                  | inr h2 ↦
+                        let c3 : (exp < 143) ⊎ (143 ≤ exp) = omega in
+                        elim c3 [
+                            inl h3 ↦
+                                let hnv : get_or known.shr-norm_val.result l 0 ≡ (exp - 112) * 1024 + mant / 8192 =
+                                    grind only (h_norm_val, h_sub_n, h_sp38, h_sp13a, h_abs, h2, h3) in
+                                grind only (h_body_sel, h_lt478, h_sp478, h_fin_val, h_lt388, h_sp388, h_abs, hnv, h1, h2, h3)
+                          | inr h3 ↦
+                                grind only (h_body_sel, h_lt478, h_sp478, h_inf_nan, h_isnan, h_sp7f8, h_nan_val, h_sp7c, h_abs, h1, h2, h3)
+                        ]
+                ]
+        ] in
+    -- sign | body, then cast u32 -> u16
+    let h_out32_raw = u_bin_lane u32.or known.bitand-sign.result known.select-body.result known.bitor-2.result l
+        known.bitor-2.ensures.value (omega only (known.bitand-sign.range-length, hl)) (omega only (known.select-body.range-length, hl)) in
+    let h_blt : get_or known.select-body.result l 0 < 32768 =
+        rw h_body (f32_body_lt_32768 abs_b omega) in
+    let h_out32 : get_or known.bitor-2.result l 0 ≡ f32_bits_to_f16_spec bits =
+        h_out32_raw
+        ∙ ap (λ s. bit_or s (get_or known.select-body.result l 0)) h_sign
+        ∙ mul-two-pow-bit_or 15 (bits / 2 ^ 31) (get_or known.select-body.result l 0) h_blt
+        ∙ ap (λ b. (bits / 2 ^ 31) * 32768 + b) h_body in
+    let h_lt16 : get_or known.bitor-2.result l 0 < 65536 =
+        rw h_out32 (f32_to_f16_bounded bits hbits_lt) in
+    cast_u32_to_u16_lane known.bitor-2.result known.cast.result l
+        known.cast.ensures.value (omega only (known.bitor-2.range-length, hl)) h_lt16
+    ∙ h_out32
+
+-- ============================================================================
+-- 2. 8-wide AVX2 HalfToFloat (`half_to_float_bits_u16x8`)
+-- ============================================================================
+
+pub half_to_float_bits_u16x8-returns {𝓁} : half_to_float_bits_u16x8-returns-goal {𝓁}
+half_to_float_bits_u16x8-returns known l hl =
+    let val = get_or known.args.val l 0 in
+    let hval_lt : val < 65536 = known.ranges.val-lanes l hl in
+    let h_h : get_or known.cast-h.result l 0 ≡ val =
+        cast_u16_to_u32_lane known.args.val known.cast-h.result l
+            known.cast-h.ensures.value (omega only (known.ranges.val-length, hl)) hval_lt in
+    -- sign = (h & 0x8000) << 16
+    let h_sp1 = u_splat_lane 8 0x8000 l known.splat.result known.splat.ensures.value hl in
+    let h_and_s = u_bin_lane u32.and known.cast-h.result known.splat.result known.bitand.result l
+        known.bitand.ensures.value (omega only (known.cast-h.range-length, hl)) (omega only (known.splat.range-length, hl)) in
+    let h_sp2 = u_splat_lane 8 16 l known.splat-2.result known.splat-2.ensures.value hl in
+    let h_sign_raw = u_bin_lane u32.shl known.bitand.result known.splat-2.result known.shl-sign.result l
+        known.shl-sign.ensures.value (omega only (known.bitand.range-length, hl)) (omega only (known.splat-2.range-length, hl)) in
+    let h_sign : get_or known.shl-sign.result l 0 ≡ ((val / 32768) % 2) * 2 ^ 31 =
+        let ha : get_or known.bitand.result l 0 ≡ (val / 32768) * 32768 =
+            grind only (h_and_s, h_h, h_sp1) ∙ bit_and_sign_h16 val hval_lt in
+        grind only (h_sign_raw, ha, h_sp2, hval_lt) in
+    -- exp = (h >> 10) & 31
+    let h_sp3 = u_splat_lane 8 10 l known.splat-3.result known.splat-3.ensures.value hl in
+    let h_shr10 = u_bin_lane u32.shr known.cast-h.result known.splat-3.result known.shr.result l
+        known.shr.ensures.value (omega only (known.cast-h.range-length, hl)) (omega only (known.splat-3.range-length, hl)) in
+    let h_sp4 = u_splat_lane 8 31 l known.splat-4.result known.splat-4.ensures.value hl in
+    let h_exp_raw = u_bin_lane u32.and known.shr.result known.splat-4.result known.bitand-exp.result l
+        known.bitand-exp.ensures.value (omega only (known.shr.range-length, hl)) (omega only (known.splat-4.range-length, hl)) in
+    let h_exp : get_or known.bitand-exp.result l 0 ≡ (val / 1024) % 32 =
+        grind only (h_exp_raw, h_shr10, h_h, h_sp3, h_sp4) ∙ bit_and-two-pow-sub-one 5 (val / 1024) in
+    let exp = (val / 1024) % 32 in
+    -- mant = h & 1023
+    let h_sp5 = u_splat_lane 8 1023 l known.splat-5.result known.splat-5.ensures.value hl in
+    let h_mant_raw = u_bin_lane u32.and known.cast-h.result known.splat-5.result known.bitand-mant.result l
+        known.bitand-mant.ensures.value (omega only (known.cast-h.range-length, hl)) (omega only (known.splat-5.range-length, hl)) in
+    let h_mant : get_or known.bitand-mant.result l 0 ≡ val % 1024 =
+        grind only (h_mant_raw, h_h, h_sp5) ∙ bit_and-two-pow-sub-one 10 val in
+    let mant = val % 1024 in
+    -- Final select: exp == 0 ? sub_body : norm_body
+    let h_sp29 = u_splat_lane 8 0 l known.splat-29.result known.splat-29.ensures.value hl in
+    let h_eq0 = simd_u_eq known.bitand-exp.result known.splat-29.result known.simd_eq-3.result l
+        known.simd_eq-3.ensures.value (omega only (known.bitand-exp.range-length, hl)) (omega only (known.splat-29.range-length, hl)) in
+    let h_body_sel = u_select_lane known.simd_eq-3.result known.select-sub_body.result known.bitor-norm_body.result known.select-body.result l
+        known.select-body.ensures.value
+        (mask_len8 eqb known.bitand-exp.result known.splat-29.result known.simd_eq-3.result l
+            known.simd_eq-3.ensures.value known.bitand-exp.range-length known.splat-29.range-length hl)
+        (omega only (known.select-sub_body.range-length, hl))
+        (omega only (known.bitor-norm_body.range-length, hl)) in
+    let h_body : get_or known.select-body.result l 0 ≡ f16_to_f32_body val =
+        let c0 : (exp ≡ 0) ⊎ (0 < exp) = omega in
+        elim c0 [
+            inl he0 ↦
+                let h_sp22 = u_splat_lane 8 0 l known.splat-22.result known.splat-22.ensures.value hl in
+                let h_meq0 = simd_u_eq known.bitand-mant.result known.splat-22.result known.simd_eq.result l
+                    known.simd_eq.ensures.value (omega only (known.bitand-mant.range-length, hl)) (omega only (known.splat-22.range-length, hl)) in
+                let h_sp23 = u_splat_lane 8 0 l known.splat-23.result known.splat-23.ensures.value hl in
+                let h_sub_sel = u_select_lane known.simd_eq.result known.splat-23.result known.bitor-sub_nz.result known.select-sub_body.result l
+                    known.select-sub_body.ensures.value
+                    (mask_len8 eqb known.bitand-mant.result known.splat-22.result known.simd_eq.result l
+                        known.simd_eq.ensures.value known.bitand-mant.range-length known.splat-22.range-length hl)
+                    (omega only (known.splat-23.range-length, hl))
+                    (omega only (known.bitor-sub_nz.range-length, hl)) in
+                let cm : (mant ≡ 0) ⊎ (0 < mant) = omega in
+                elim cm [
+                    inl hm0 ↦ grind only (h_body_sel, h_eq0, h_sp29, h_exp, he0, h_sub_sel, h_meq0, h_sp22, h_sp23, h_mant, hm0)
+                  | inr hmp ↦
+                        -- Step 1: < 4
+                        let h_sp6 = u_splat_lane 8 4 l known.splat-6.result known.splat-6.ensures.value hl in
+                        let h_lt4 = u_cmp_lane u32.lt known.bitand-mant.result known.splat-6.result known.simd_lt-lt4.result l
+                            known.simd_lt-lt4.ensures.value (omega only (known.bitand-mant.range-length, hl)) (omega only (known.splat-6.range-length, hl)) in
+                        let h_sp7 = u_splat_lane 8 8 l known.splat-7.result known.splat-7.ensures.value hl in
+                        let h_sh1 = u_bin_lane u32.shl known.bitand-mant.result known.splat-7.result known.shl.result l
+                            known.shl.ensures.value (omega only (known.bitand-mant.range-length, hl)) (omega only (known.splat-7.range-length, hl)) in
+                        let h_ml1 = mask_len8 u32.lt known.bitand-mant.result known.splat-6.result known.simd_lt-lt4.result l
+                            known.simd_lt-lt4.ensures.value known.bitand-mant.range-length known.splat-6.range-length hl in
+                        let h_m1 = u_select_lane known.simd_lt-lt4.result known.shl.result known.bitand-mant.result known.select-m1.result l
+                            known.select-m1.ensures.value h_ml1 (omega only (known.shl.range-length, hl)) (omega only (known.bitand-mant.range-length, hl)) in
+                        let h_sp8 = u_splat_lane 8 104 l known.splat-8.result known.splat-8.ensures.value hl in
+                        let h_sp9 = u_splat_lane 8 112 l known.splat-9.result known.splat-9.ensures.value hl in
+                        let h_e1 = u_select_lane known.simd_lt-lt4.result known.splat-8.result known.splat-9.result known.select-e1.result l
+                            known.select-e1.ensures.value h_ml1 (omega only (known.splat-8.range-length, hl)) (omega only (known.splat-9.range-length, hl)) in
+                        let hs1 : (get_or known.select-m1.result l 0, get_or known.select-e1.result l 0) ≡ norm10_step 4 256 8 (mant, 112) =
+                            grind only (h_m1, h_e1, h_lt4, h_sp6, h_sh1, h_sp7, h_sp8, h_sp9, h_mant) in
+                        -- Step 2: < 64
+                        let h_sp10 = u_splat_lane 8 64 l known.splat-10.result known.splat-10.ensures.value hl in
+                        let h_lt64 = u_cmp_lane u32.lt known.select-m1.result known.splat-10.result known.simd_lt-lt64.result l
+                            known.simd_lt-lt64.ensures.value (omega only (known.select-m1.range-length, hl)) (omega only (known.splat-10.range-length, hl)) in
+                        let h_sp11 = u_splat_lane 8 4 l known.splat-11.result known.splat-11.ensures.value hl in
+                        let h_sh2 = u_bin_lane u32.shl known.select-m1.result known.splat-11.result known.shl-2.result l
+                            known.shl-2.ensures.value (omega only (known.select-m1.range-length, hl)) (omega only (known.splat-11.range-length, hl)) in
+                        let h_ml2 = mask_len8 u32.lt known.select-m1.result known.splat-10.result known.simd_lt-lt64.result l
+                            known.simd_lt-lt64.ensures.value known.select-m1.range-length known.splat-10.range-length hl in
+                        let h_m2 = u_select_lane known.simd_lt-lt64.result known.shl-2.result known.select-m1.result known.select-m2.result l
+                            known.select-m2.ensures.value h_ml2 (omega only (known.shl-2.range-length, hl)) (omega only (known.select-m1.range-length, hl)) in
+                        let h_sp12 = u_splat_lane 8 4 l known.splat-12.result known.splat-12.ensures.value hl in
+                        let h_sub2 = u_bin_lane u32.sub known.select-e1.result known.splat-12.result known.sub.result l
+                            known.sub.ensures.value (omega only (known.select-e1.range-length, hl)) (omega only (known.splat-12.range-length, hl)) in
+                        let h_e2 = u_select_lane known.simd_lt-lt64.result known.sub.result known.select-e1.result known.select-e2.result l
+                            known.select-e2.ensures.value h_ml2 (omega only (known.sub.range-length, hl)) (omega only (known.select-e1.range-length, hl)) in
+                        let hs2 : (get_or known.select-m2.result l 0, get_or known.select-e2.result l 0) ≡ norm10_step 64 16 4 (norm10_step 4 256 8 (mant, 112)) =
+                            grind only (hs1, h_m2, h_e2, h_lt64, h_sp10, h_sh2, h_sp11, h_sub2, h_sp12) in
+                        -- Step 3: < 256
+                        let h_sp13 = u_splat_lane 8 256 l known.splat-13.result known.splat-13.ensures.value hl in
+                        let h_lt256 = u_cmp_lane u32.lt known.select-m2.result known.splat-13.result known.simd_lt-lt256.result l
+                            known.simd_lt-lt256.ensures.value (omega only (known.select-m2.range-length, hl)) (omega only (known.splat-13.range-length, hl)) in
+                        let h_sp14 = u_splat_lane 8 2 l known.splat-14.result known.splat-14.ensures.value hl in
+                        let h_sh3 = u_bin_lane u32.shl known.select-m2.result known.splat-14.result known.shl-3.result l
+                            known.shl-3.ensures.value (omega only (known.select-m2.range-length, hl)) (omega only (known.splat-14.range-length, hl)) in
+                        let h_ml3 = mask_len8 u32.lt known.select-m2.result known.splat-13.result known.simd_lt-lt256.result l
+                            known.simd_lt-lt256.ensures.value known.select-m2.range-length known.splat-13.range-length hl in
+                        let h_m3 = u_select_lane known.simd_lt-lt256.result known.shl-3.result known.select-m2.result known.select-m3.result l
+                            known.select-m3.ensures.value h_ml3 (omega only (known.shl-3.range-length, hl)) (omega only (known.select-m2.range-length, hl)) in
+                        let h_sp15 = u_splat_lane 8 2 l known.splat-15.result known.splat-15.ensures.value hl in
+                        let h_sub3 = u_bin_lane u32.sub known.select-e2.result known.splat-15.result known.sub-2.result l
+                            known.sub-2.ensures.value (omega only (known.select-e2.range-length, hl)) (omega only (known.splat-15.range-length, hl)) in
+                        let h_e3 = u_select_lane known.simd_lt-lt256.result known.sub-2.result known.select-e2.result known.select-e3.result l
+                            known.select-e3.ensures.value h_ml3 (omega only (known.sub-2.range-length, hl)) (omega only (known.select-e2.range-length, hl)) in
+                        let hs3 : (get_or known.select-m3.result l 0, get_or known.select-e3.result l 0) ≡ norm10_step 256 4 2 (norm10_step 64 16 4 (norm10_step 4 256 8 (mant, 112))) =
+                            grind only (hs2, h_m3, h_e3, h_lt256, h_sp13, h_sh3, h_sp14, h_sub3, h_sp15) in
+                        -- Step 4: < 512
+                        let h_sp16 = u_splat_lane 8 512 l known.splat-16.result known.splat-16.ensures.value hl in
+                        let h_lt512 = u_cmp_lane u32.lt known.select-m3.result known.splat-16.result known.simd_lt-lt512.result l
+                            known.simd_lt-lt512.ensures.value (omega only (known.select-m3.range-length, hl)) (omega only (known.splat-16.range-length, hl)) in
+                        let h_sp17 = u_splat_lane 8 1 l known.splat-17.result known.splat-17.ensures.value hl in
+                        let h_sh4 = u_bin_lane u32.shl known.select-m3.result known.splat-17.result known.shl-4.result l
+                            known.shl-4.ensures.value (omega only (known.select-m3.range-length, hl)) (omega only (known.splat-17.range-length, hl)) in
+                        let h_ml4 = mask_len8 u32.lt known.select-m3.result known.splat-16.result known.simd_lt-lt512.result l
+                            known.simd_lt-lt512.ensures.value known.select-m3.range-length known.splat-16.range-length hl in
+                        let h_m4 = u_select_lane known.simd_lt-lt512.result known.shl-4.result known.select-m3.result known.select-m4.result l
+                            known.select-m4.ensures.value h_ml4 (omega only (known.shl-4.range-length, hl)) (omega only (known.select-m3.range-length, hl)) in
+                        let h_sp18 = u_splat_lane 8 1 l known.splat-18.result known.splat-18.ensures.value hl in
+                        let h_sub4 = u_bin_lane u32.sub known.select-e3.result known.splat-18.result known.sub-3.result l
+                            known.sub-3.ensures.value (omega only (known.select-e3.range-length, hl)) (omega only (known.splat-18.range-length, hl)) in
+                        let h_e4 = u_select_lane known.simd_lt-lt512.result known.sub-3.result known.select-e3.result known.select-e4.result l
+                            known.select-e4.ensures.value h_ml4 (omega only (known.sub-3.range-length, hl)) (omega only (known.select-e3.range-length, hl)) in
+                        let hs4 : (get_or known.select-m4.result l 0, get_or known.select-e4.result l 0) ≡ f16_subnormal_norm mant =
+                            grind only (hs3, h_m4, h_e4, h_lt512, h_sp16, h_sh4, h_sp17, h_sub4, h_sp18) in
+                        let ns = f16_subnormal_norm_spec mant hmp omega in
+                        -- sub_nz = (e4 << 23) | ((m4 & 511) << 14)
+                        let h_sp19 = u_splat_lane 8 23 l known.splat-19.result known.splat-19.ensures.value hl in
+                        let h_sh5 = u_bin_lane u32.shl known.select-e4.result known.splat-19.result known.shl-5.result l
+                            known.shl-5.ensures.value (omega only (known.select-e4.range-length, hl)) (omega only (known.splat-19.range-length, hl)) in
+                        let h_sp20 = u_splat_lane 8 511 l known.splat-20.result known.splat-20.ensures.value hl in
+                        let h_and2 = u_bin_lane u32.and known.select-m4.result known.splat-20.result known.bitand-2.result l
+                            known.bitand-2.ensures.value (omega only (known.select-m4.range-length, hl)) (omega only (known.splat-20.range-length, hl)) in
+                        let h_and2_mod : get_or known.bitand-2.result l 0 ≡ get_or known.select-m4.result l 0 % 512 =
+                            grind only (h_and2, h_sp20) ∙ bit_and-two-pow-sub-one 9 (get_or known.select-m4.result l 0) in
+                        let h_sp21 = u_splat_lane 8 14 l known.splat-21.result known.splat-21.ensures.value hl in
+                        let h_sh6 = u_bin_lane u32.shl known.bitand-2.result known.splat-21.result known.shl-6.result l
+                            known.shl-6.ensures.value (omega only (known.bitand-2.range-length, hl)) (omega only (known.splat-21.range-length, hl)) in
+                        let h_sub_nz = u_bin_lane u32.or known.shl-5.result known.shl-6.result known.bitor-sub_nz.result l
+                            known.bitor-sub_nz.ensures.value (omega only (known.shl-5.range-length, hl)) (omega only (known.shl-6.range-length, hl)) in
+                        let hor : bit_or (get_or known.select-e4.result l 0 * 2 ^ 23) ((get_or known.select-m4.result l 0 % 512) * 16384)
+                                  ≡ get_or known.select-e4.result l 0 * 2 ^ 23 + (get_or known.select-m4.result l 0 % 512) * 16384 =
+                            mul-two-pow-bit_or 23 (get_or known.select-e4.result l 0) ((get_or known.select-m4.result l 0 % 512) * 16384) omega in
+                        grind only (h_body_sel, h_eq0, h_sp29, h_exp, he0, h_sub_sel, h_meq0, h_sp22, h_mant, hmp,
+                                    hs4, ns, h_sub_nz, h_sh5, h_sp19, h_sh6, h_sp21, h_and2_mod, hor)
+                ]
+          | inr hep ↦
+                let h_sp24 = u_splat_lane 8 31 l known.splat-24.result known.splat-24.ensures.value hl in
+                let h_eq31 = simd_u_eq known.bitand-exp.result known.splat-24.result known.simd_eq-2.result l
+                    known.simd_eq-2.ensures.value (omega only (known.bitand-exp.range-length, hl)) (omega only (known.splat-24.range-length, hl)) in
+                let h_sp25 = u_splat_lane 8 0x7F800000 l known.splat-25.result known.splat-25.ensures.value hl in
+                let h_sp26 = u_splat_lane 8 112 l known.splat-26.result known.splat-26.ensures.value hl in
+                let h_add = u32_add_lane_exact known.bitand-exp.result known.splat-26.result known.add.result l
+                    known.add.ensures.value (omega only (known.bitand-exp.range-length, hl)) (omega only (known.splat-26.range-length, hl))
+                    (omega only (h_exp, h_sp26)) in
+                let h_sp27 = u_splat_lane 8 23 l known.splat-27.result known.splat-27.ensures.value hl in
+                let h_sh7 = u_bin_lane u32.shl known.add.result known.splat-27.result known.shl-7.result l
+                    known.shl-7.ensures.value (omega only (known.add.range-length, hl)) (omega only (known.splat-27.range-length, hl)) in
+                let h_nexp = u_select_lane known.simd_eq-2.result known.splat-25.result known.shl-7.result known.select-norm_exp.result l
+                    known.select-norm_exp.ensures.value
+                    (mask_len8 eqb known.bitand-exp.result known.splat-24.result known.simd_eq-2.result l
+                        known.simd_eq-2.ensures.value known.bitand-exp.range-length known.splat-24.range-length hl)
+                    (omega only (known.splat-25.range-length, hl))
+                    (omega only (known.shl-7.range-length, hl)) in
+                let h_sp28 = u_splat_lane 8 13 l known.splat-28.result known.splat-28.ensures.value hl in
+                let h_sh8 = u_bin_lane u32.shl known.bitand-mant.result known.splat-28.result known.shl-8.result l
+                    known.shl-8.ensures.value (omega only (known.bitand-mant.range-length, hl)) (omega only (known.splat-28.range-length, hl)) in
+                let h_nb = u_bin_lane u32.or known.select-norm_exp.result known.shl-8.result known.bitor-norm_body.result l
+                    known.bitor-norm_body.ensures.value (omega only (known.select-norm_exp.range-length, hl)) (omega only (known.shl-8.range-length, hl)) in
+                let c31 : (exp ≡ 31) ⊎ (exp < 31) = omega in
+                elim c31 [
+                    inl he31 ↦
+                        let hor : bit_or (255 * 2 ^ 23) (mant * 8192) ≡ 255 * 2 ^ 23 + mant * 8192 =
+                            mul-two-pow-bit_or 23 255 (mant * 8192) omega in
+                        grind only (h_body_sel, h_eq0, h_sp29, h_exp, hep, he31, h_nb, h_nexp, h_eq31, h_sp24, h_sp25, h_sh8, h_sp28, h_mant, hor)
+                  | inr hlt ↦
+                        let hor : bit_or ((exp + 112) * 2 ^ 23) (mant * 8192) ≡ (exp + 112) * 2 ^ 23 + mant * 8192 =
+                            mul-two-pow-bit_or 23 (exp + 112) (mant * 8192) omega in
+                        grind only (h_body_sel, h_eq0, h_sp29, h_exp, hep, hlt, h_nb, h_nexp, h_eq31, h_sp24, h_sh7, h_add, h_sp26, h_sp27, h_sh8, h_sp28, h_mant, hor)
+                ]
+        ] in
+    let h_out_raw = u_bin_lane u32.or known.shl-sign.result known.select-body.result known.bitor.result l
+        known.bitor.ensures.value (omega only (known.shl-sign.range-length, hl)) (omega only (known.select-body.range-length, hl)) in
+    let h_blt : get_or known.select-body.result l 0 < 2 ^ 31 =
+        rw h_body (f16_to_f32_body_lt_2p31 val hval_lt) in
+    h_out_raw
+    ∙ ap (λ s. bit_or s (get_or known.select-body.result l 0)) h_sign
+    ∙ mul-two-pow-bit_or 31 ((val / 32768) % 2) (get_or known.select-body.result l 0) h_blt
+    ∙ ap (λ b. ((val / 32768) % 2) * 2 ^ 31 + b) h_body
+
+-- ============================================================================
+-- 3. Batch loop invariant preservation (`float_to_half_batch_opt`, `half_to_float_batch_opt`)
+-- ============================================================================
+
+pub float_to_half_batch_opt-main-preserved {𝓁} : float_to_half_batch_opt-main-preserved-goal {𝓁}
+float_to_half_batch_opt-main-preserved known =
+    let inv = known.main.invariant in
+    let hi = known.i.is in
+    ( omega
+    , grind only (inv.1, known.store_u16x8.ensures.len)
+    , λ k hk.
+        let c : (k < known.main.i) ⊎ (known.main.i ≤ k) = omega in
+        elim c [
+            inl hlt ↦
+                known.store_u16x8.ensures.before k hlt ∙ inv.2 k hlt
+          | inr hge ↦
+                let l = k - known.main.i in
+                let hkl : known.main.i + l ≡ k = omega only (hge) in
+                let hl : l < 8 = omega only (hk, hi, hge) in
+                ap (λ idx. get_or known.borrow-store_u16x8.new idx 0) (sym hkl)
+                ∙ known.store_u16x8.ensures.inside l hl
+                ∙ known.float_bits_to_half_u32x8.ensures.value l hl
+                ∙ ap f32_bits_to_f16_spec (known.load_u32x8-v.ensures.value l hl ∙ ap (λ idx. get_or known.args.src.now idx 0) hkl)
+        ] )
+
+pub half_to_float_batch_opt-main-preserved {𝓁} : half_to_float_batch_opt-main-preserved-goal {𝓁}
+half_to_float_batch_opt-main-preserved known =
+    let inv = known.main.invariant in
+    let hi = known.i.is in
+    ( omega
+    , grind only (inv.1, known.store_u32x8.ensures.len)
+    , λ k hk.
+        let c : (k < known.main.i) ⊎ (known.main.i ≤ k) = omega in
+        elim c [
+            inl hlt ↦
+                known.store_u32x8.ensures.before k hlt ∙ inv.2 k hlt
+          | inr hge ↦
+                let l = k - known.main.i in
+                let hkl : known.main.i + l ≡ k = omega only (hge) in
+                let hl : l < 8 = omega only (hk, hi, hge) in
+                ap (λ idx. get_or known.borrow-store_u32x8.new idx 0) (sym hkl)
+                ∙ known.store_u32x8.ensures.inside l hl
+                ∙ known.half_to_float_bits_u16x8.ensures.value l hl
+                ∙ ap f16_to_f32_spec (known.load_u16x8-v.ensures.value l hl ∙ ap (λ idx. get_or known.args.src.now idx 0) hkl)
+        ] )

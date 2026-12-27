@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Proved 8-wide AVX2 SIMD kernels (`clblast_opt`) for CLBlast float32 <-> fp16
+//! bit conversion (`FloatToHalf` / `HalfToFloat`).
+//!
+//! Every kernel proves exact 0-bit parity with `clblast_base` (`f32_bits_to_f16_spec`
+//! and `f16_to_f32_spec`), `#![total]`, `proved = True`, 0 axioms, 0 `unsafe`.
+
+use clblast_base::{float_bits_to_half_scalar, half_to_float_bits_scalar};
+use core::simd::prelude::*;
+use core::slice::{chunk_at_mut, copy_chunk_at};
+use dsp_core::{load_u32x8, store_u32x8};
+
+ghost { from native.List use get_or };
+
+#[inline(always)]
+fn load_u16x8(s: &[u16], off: usize) -> u16x8
+    requires { off + 8 ≤ length s.now }
+    ensures value { (l : ℕ) → l < 8 → get_or result l 0 ≡ get_or s.now (off + l) 0 }
+{
+    u16x8::from_array(copy_chunk_at::<u16, 8>(s, off))
+}
+
+#[inline(always)]
+fn store_u16x8(s: &mut [u16], off: usize, v: u16x8)
+    requires { off + 8 ≤ length s.old }
+    ensures len { length s.new ≡ length s.old }
+    ensures inside { (l : ℕ) → l < 8 → get_or s.new (off + l) 0 ≡ get_or v l 0 }
+    ensures before { (k : ℕ) → k < off → get_or s.new k 0 ≡ get_or s.old k 0 }
+    ensures after { (k : ℕ) → off + 8 ≤ k → get_or s.new k 0 ≡ get_or s.old k 0 }
+{
+    *chunk_at_mut::<u16, 8>(s, off) = v.to_array();
+}
+
+/// 8-wide AVX2 branchless float32-bits -> fp16 conversion (`vpsrlvd` + `vpblendvb`).
+#[inline(always)]
+pub fn float_bits_to_half_u32x8(bits: u32x8) -> u16x8
+    ensures value {
+        (l : ℕ) → l < 8 → get_or result l 0 ≡ specs.f32_bits_to_f16_spec (get_or bits l 0)
+    }
+{
+    let sign = (bits >> u32x8::splat(16)) & u32x8::splat(0x8000);
+    let abs_bits = bits & u32x8::splat(0x7FFF_FFFF);
+    let exp = abs_bits >> u32x8::splat(23);
+    let mant = abs_bits & u32x8::splat(0x007F_FFFF);
+
+    let clamped_exp = exp.simd_max(u32x8::splat(102)).simd_min(u32x8::splat(112));
+    let sub_shift = u32x8::splat(126) - clamped_exp;
+    let sub_val = (u32x8::splat(0x0080_0000) | mant) >> sub_shift;
+
+    let norm_val = (abs_bits - u32x8::splat(0x3800_0000)) >> u32x8::splat(13);
+
+    let is_nan = u32x8::splat(0x7F80_0000).simd_lt(abs_bits);
+    let nan_val = u32x8::splat(0x7E00) | (mant >> u32x8::splat(13));
+    let inf_nan = is_nan.select(nan_val, u32x8::splat(0x7C00));
+
+    let fin_val = abs_bits.simd_lt(u32x8::splat(0x3880_0000)).select(sub_val, norm_val);
+    let body = abs_bits.simd_lt(u32x8::splat(0x4780_0000)).select(fin_val, inf_nan);
+    (sign | body).cast::<u16>()
+}
+
+#[inline(never)]
+pub fn float_to_half_batch_opt(src: &[u32], dst: &mut [u16])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures vals {
+        (k : ℕ) → k < length src.now →
+            get_or dst.new k 0 ≡ specs.f32_bits_to_f16_spec (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    'main: while i + 8 <= n {
+        let v = load_u32x8(src, i);
+        store_u16x8(dst, i, float_bits_to_half_u32x8(v));
+        i += 8;
+    }
+    'tail: while i < n {
+        dst[i] = float_bits_to_half_scalar(src[i]);
+        i += 1;
+    }
+}
+
+/// 8-wide AVX2 branchless fp16 -> float32-bits conversion (4-step integer subnormal normalization).
+#[inline(always)]
+pub fn half_to_float_bits_u16x8(val: u16x8) -> u32x8
+    ensures value {
+        (l : ℕ) → l < 8 → get_or result l 0 ≡ specs.f16_to_f32_spec (get_or val l 0)
+    }
+{
+    let h = val.cast::<u32>();
+    let sign = (h & u32x8::splat(0x8000)) << u32x8::splat(16);
+    let exp = (h >> u32x8::splat(10)) & u32x8::splat(0x1F);
+    let mant = h & u32x8::splat(0x03FF);
+
+    let lt4 = mant.simd_lt(u32x8::splat(4));
+    let m1 = lt4.select(mant << u32x8::splat(8), mant);
+    let e1 = lt4.select(u32x8::splat(104), u32x8::splat(112));
+
+    let lt64 = m1.simd_lt(u32x8::splat(64));
+    let m2 = lt64.select(m1 << u32x8::splat(4), m1);
+    let e2 = lt64.select(e1 - u32x8::splat(4), e1);
+
+    let lt256 = m2.simd_lt(u32x8::splat(256));
+    let m3 = lt256.select(m2 << u32x8::splat(2), m2);
+    let e3 = lt256.select(e2 - u32x8::splat(2), e2);
+
+    let lt512 = m3.simd_lt(u32x8::splat(512));
+    let m4 = lt512.select(m3 << u32x8::splat(1), m3);
+    let e4 = lt512.select(e3 - u32x8::splat(1), e3);
+
+    let sub_nz = (e4 << u32x8::splat(23)) | ((m4 & u32x8::splat(0x01FF)) << u32x8::splat(14));
+    let sub_body = mant.simd_eq(u32x8::splat(0)).select(u32x8::splat(0), sub_nz);
+
+    let norm_exp = exp.simd_eq(u32x8::splat(31)).select(
+        u32x8::splat(0x7F80_0000),
+        (exp + u32x8::splat(112)) << u32x8::splat(23),
+    );
+    let norm_body = norm_exp | (mant << u32x8::splat(13));
+    let body = exp.simd_eq(u32x8::splat(0)).select(sub_body, norm_body);
+    sign | body
+}
+
+#[inline(never)]
+pub fn half_to_float_batch_opt(src: &[u16], dst: &mut [u32])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures vals {
+        (k : ℕ) → k < length src.now →
+            get_or dst.new k 0 ≡ specs.f16_to_f32_spec (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    'main: while i + 8 <= n {
+        let v = load_u16x8(src, i);
+        store_u32x8(dst, i, half_to_float_bits_u16x8(v));
+        i += 8;
+    }
+    'tail: while i < n {
+        dst[i] = half_to_float_bits_scalar(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_opt_eq_base_parity()
+    panics_only_if { ⊤ }
+{
+    let src_f32: [u32; 17] = [
+        0x0000_0000, 0x8000_0000, 0x337F_FFFF, 0x3380_0000,
+        0x3400_0000, 0x387F_C000, 0x3880_0000, 0x3F80_0000,
+        0xBF80_0000, 0x477F_E000, 0x4780_0000, 0x7F80_0000,
+        0xFF80_0000, 0x7F80_0001, 0xFF80_0001, 0x7FC0_0000,
+        0xFFFF_FFFF,
+    ];
+    let mut b_f16: [u16; 17] = [0; 17];
+    let mut o_f16: [u16; 17] = [0; 17];
+    clblast_base::float_to_half_batch_base(&src_f32, &mut b_f16);
+    float_to_half_batch_opt(&src_f32, &mut o_f16);
+    assert_eq!(b_f16[0], o_f16[0]);
+    assert_eq!(b_f16[3], o_f16[3]);
+    assert_eq!(b_f16[7], o_f16[7]);
+    assert_eq!(b_f16[13], o_f16[13]);
+    assert_eq!(b_f16[14], o_f16[14]);
+    assert_eq!(b_f16[16], o_f16[16]);
+    assert_eq!(o_f16[13], 0x7E00);
+    assert_eq!(o_f16[14], 0xFE00);
+
+    let src_f16: [u16; 17] = [
+        0x0000, 0x8000, 0x0001, 0x0002, 0x0003, 0x0004, 0x003F, 0x0040,
+        0x01FF, 0x0200, 0x03FF, 0x0400, 0x3C00, 0xBC00, 0x7BFF, 0x7C00,
+        0x7E01,
+    ];
+    let mut b_f32: [u32; 17] = [0; 17];
+    let mut o_f32: [u32; 17] = [0; 17];
+    clblast_base::half_to_float_batch_base(&src_f16, &mut b_f32);
+    half_to_float_batch_opt(&src_f16, &mut o_f32);
+    assert_eq!(b_f32[0], o_f32[0]);
+    assert_eq!(b_f32[2], o_f32[2]);
+    assert_eq!(b_f32[4], o_f32[4]);
+    assert_eq!(b_f32[10], o_f32[10]);
+    assert_eq!(b_f32[12], o_f32[12]);
+    assert_eq!(b_f32[16], o_f32[16]);
+}

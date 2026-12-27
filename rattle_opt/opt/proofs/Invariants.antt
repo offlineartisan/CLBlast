@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.clblast_opt.crate.given use
+    float_to_half_batch_opt-given, half_to_float_batch_opt-given
+from Rattle.clblast_opt.specs use f16_to_f32_spec, f32_bits_to_f16_spec
+from native.List use get_or, length
+from std.Path use ◌≡◌
+
+abbrev pub float_to_half_batch_opt {𝓁} : float_to_half_batch_opt-given {𝓁, _}
+float_to_half_batch_opt = record {
+  main = λ now.
+      (now.i ≤ now.n)
+      × (length now.dst.old ≡ length now.src.now)
+      × ((k : ℕ) → k < now.i → get_or now.dst.old k 0 ≡ f32_bits_to_f16_spec (get_or now.src.now k 0));
+  main-measure = λ now. now.n - now.i;
+  tail = λ now.
+      (now.i ≤ now.n)
+      × (length now.dst.old ≡ length now.src.now)
+      × ((k : ℕ) → k < now.i → get_or now.dst.old k 0 ≡ f32_bits_to_f16_spec (get_or now.src.now k 0));
+  tail-measure = λ now. now.n - now.i;
+}
+
+abbrev pub half_to_float_batch_opt {𝓁} : half_to_float_batch_opt-given {𝓁, _}
+half_to_float_batch_opt = record {
+  main = λ now.
+      (now.i ≤ now.n)
+      × (length now.dst.old ≡ length now.src.now)
+      × ((k : ℕ) → k < now.i → get_or now.dst.old k 0 ≡ f16_to_f32_spec (get_or now.src.now k 0));
+  main-measure = λ now. now.n - now.i;
+  tail = λ now.
+      (now.i ≤ now.n)
+      × (length now.dst.old ≡ length now.src.now)
+      × ((k : ℕ) → k < now.i → get_or now.dst.old k 0 ≡ f16_to_f32_spec (get_or now.src.now k 0));
+  tail-measure = λ now. now.n - now.i;
+}

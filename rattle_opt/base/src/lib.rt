@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Proved scalar reference kernels (`clblast_base`) for IEEE-754 float32 <-> fp16
+//! bit conversion (`FloatToHalf` / `HalfToFloat` in `include/clblast_half.h`).
+//!
+//! All functions are `#![total]` with `proved = True` and 0 axioms under Regime A.
+
+ghost { from native.List use get_or };
+
+#[inline(always)]
+pub fn float_bits_to_half_scalar(bits: u32) -> u16
+    ensures { result ≡ specs.f32_bits_to_f16_spec bits }
+{
+    let sign: u32 = (bits >> 16) & 0x8000_u32;
+    let abs_bits: u32 = bits & 0x7FFF_FFFF_u32;
+    let exp: u32 = abs_bits >> 23;
+    let mant: u32 = abs_bits & 0x007F_FFFF_u32;
+    let body: u32 = if exp < 103_u32 {
+        0_u32
+    } else if exp < 113_u32 {
+        let shift: u32 = 126_u32 - exp;
+        (0x0080_0000_u32 | mant) >> shift
+    } else if exp < 143_u32 {
+        ((exp - 112_u32) << 10) | (mant >> 13)
+    } else if abs_bits > 0x7F80_0000_u32 {
+        0x7E00_u32 | (mant >> 13)
+    } else {
+        0x7C00_u32
+    };
+    (sign | body) as u16
+}
+
+pub fn float_to_half_batch_base(src: &[u32], dst: &mut [u16])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures vals {
+        (k : ℕ) → k < length src.now →
+            get_or dst.new k 0 ≡ specs.f32_bits_to_f16_spec (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    while i < n {
+        dst[i] = float_bits_to_half_scalar(src[i]);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+pub fn half_to_float_bits_scalar(value: u16) -> u32
+    ensures { result ≡ specs.f16_to_f32_spec value }
+{
+    let h: u32 = value as u32;
+    let sign: u32 = (h & 0x8000_u32) << 16;
+    let exp: u32 = (h >> 10) & 0x1F_u32;
+    let mant: u32 = h & 0x03FF_u32;
+    let body: u32 = if exp == 0_u32 {
+        if mant == 0_u32 {
+            0_u32
+        } else {
+            let mut m: u32 = mant;
+            let mut e: u32 = 112_u32;
+            if m < 4_u32 {
+                m = m << 8;
+                e = e - 8_u32;
+            }
+            if m < 64_u32 {
+                m = m << 4;
+                e = e - 4_u32;
+            }
+            if m < 256_u32 {
+                m = m << 2;
+                e = e - 2_u32;
+            }
+            if m < 512_u32 {
+                m = m << 1;
+                e = e - 1_u32;
+            }
+            (e << 23) | ((m & 0x01FF_u32) << 14)
+        }
+    } else if exp == 31_u32 {
+        0x7F80_0000_u32 | (mant << 13)
+    } else {
+        ((exp + 112_u32) << 23) | (mant << 13)
+    };
+    sign | body
+}
+
+pub fn half_to_float_batch_base(src: &[u16], dst: &mut [u32])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures vals {
+        (k : ℕ) → k < length src.now →
+            get_or dst.new k 0 ≡ specs.f16_to_f32_spec (get_or src.now k 0)
+    }
+{
+    let n = src.len();
+    let mut i: usize = 0;
+    while i < n {
+        dst[i] = half_to_float_bits_scalar(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn test_base_f32_f16_edge_cases()
+    panics_only_if { ⊤ }
+{
+    // Exact NaN corruption repro: 0x7f800001 and 0xff800001 must NEVER become +/-Inf
+    assert_eq!(float_bits_to_half_scalar(0x7F80_0001_u32), 0x7E00_u16);
+    assert_eq!(float_bits_to_half_scalar(0xFF80_0001_u32), 0xFE00_u16);
+    assert_eq!(float_bits_to_half_scalar(0x7FC0_0000_u32), 0x7E00_u16);
+    assert_eq!(float_bits_to_half_scalar(0x7F80_0000_u32), 0x7C00_u16);
+    assert_eq!(float_bits_to_half_scalar(0xFF80_0000_u32), 0xFC00_u16);
+    // Finite boundaries: +/-0, smallest subnormal, largest subnormal, smallest normal, 1.0, max finite, overflow
+    assert_eq!(float_bits_to_half_scalar(0x0000_0000_u32), 0x0000_u16);
+    assert_eq!(float_bits_to_half_scalar(0x8000_0000_u32), 0x8000_u16);
+    assert_eq!(float_bits_to_half_scalar(0x337F_FFFF_u32), 0x0000_u16);
+    assert_eq!(float_bits_to_half_scalar(0x3380_0000_u32), 0x0001_u16);
+    assert_eq!(float_bits_to_half_scalar(0x387F_C000_u32), 0x03FF_u16);
+    assert_eq!(float_bits_to_half_scalar(0x3880_0000_u32), 0x0400_u16);
+    assert_eq!(float_bits_to_half_scalar(0x3F80_0000_u32), 0x3C00_u16);
+    assert_eq!(float_bits_to_half_scalar(0x477F_E000_u32), 0x7BFF_u16);
+    assert_eq!(float_bits_to_half_scalar(0x4780_0000_u32), 0x7C00_u16);
+    // HalfToFloat edges
+    assert_eq!(half_to_float_bits_scalar(0x0000_u16), 0x0000_0000_u32);
+    assert_eq!(half_to_float_bits_scalar(0x8000_u16), 0x8000_0000_u32);
+    assert_eq!(half_to_float_bits_scalar(0x0001_u16), 0x3380_0000_u32);
+    assert_eq!(half_to_float_bits_scalar(0x0003_u16), 0x3440_0000_u32);
+    assert_eq!(half_to_float_bits_scalar(0x03FF_u16), 0x387F_C000_u32);
+    assert_eq!(half_to_float_bits_scalar(0x0400_u16), 0x3880_0000_u32);
+    assert_eq!(half_to_float_bits_scalar(0x3C00_u16), 0x3F80_0000_u32);
+    assert_eq!(half_to_float_bits_scalar(0x7C00_u16), 0x7F80_0000_u32);
+    assert_eq!(half_to_float_bits_scalar(0x7E00_u16), 0x7FC0_0000_u32);
+}

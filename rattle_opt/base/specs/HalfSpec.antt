@@ -1,0 +1,70 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exact IEEE-754 binary32 <-> binary16 (CLBlast truncation + overflow-to-inf,
+-- NaN-preserving) bit-level specifications (Regime A, 0 axioms).
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use ◌≡◌
+
+abbrev pub f32_sign_bit : ℕ → ℕ
+f32_sign_bit bits = bits / 2 ^ 31
+
+abbrev pub f32_abs : ℕ → ℕ
+f32_abs bits = bits % 2 ^ 31
+
+abbrev pub f32_exp : ℕ → ℕ
+f32_exp bits = f32_abs bits / 2 ^ 23
+
+abbrev pub f32_mant : ℕ → ℕ
+f32_mant bits = bits % 2 ^ 23
+
+abbrev pub f32_bits_to_f16_body : ℕ → ℕ
+f32_bits_to_f16_body abs_bits =
+    let exp = abs_bits / 2 ^ 23 in
+    let mant = abs_bits % 2 ^ 23 in
+    cond (ltb exp 103)
+        0
+        (cond (ltb exp 113)
+            ((2 ^ 23 + mant) / 2 ^ (126 - exp))
+            (cond (ltb exp 143)
+                ((exp - 112) * 1024 + mant / 8192)
+                (cond (ltb 0x7F800000 abs_bits)
+                    (0x7E00 + (mant / 8192) % 512)
+                    0x7C00)))
+
+abbrev pub f32_bits_to_f16_spec : ℕ → ℕ
+f32_bits_to_f16_spec bits =
+    f32_sign_bit bits * 32768 + f32_bits_to_f16_body (f32_abs bits)
+
+abbrev pub norm10_step : ℕ → ℕ → ℕ → (ℕ × ℕ) → (ℕ × ℕ)
+norm10_step thresh shift_pow shift_amt st =
+    cond (ltb st.0 thresh) (st.0 * shift_pow, st.1 - shift_amt) st
+
+abbrev pub f16_subnormal_norm : ℕ → (ℕ × ℕ)
+f16_subnormal_norm mant =
+    let s1 = norm10_step 4 256 8 (mant, 112) in
+    let s2 = norm10_step 64 16 4 s1 in
+    let s3 = norm10_step 256 4 2 s2 in
+    norm10_step 512 2 1 s3
+
+abbrev pub f16_subnormal_to_f32_body : ℕ → ℕ
+f16_subnormal_to_f32_body mant =
+    cond (eqb mant 0)
+        0
+        (let ne = f16_subnormal_norm mant in
+         ne.1 * 2 ^ 23 + (ne.0 % 512) * 16384)
+
+abbrev pub f16_to_f32_body : ℕ → ℕ
+f16_to_f32_body h =
+    let exp = (h / 1024) % 32 in
+    let mant = h % 1024 in
+    cond (eqb exp 0)
+        (f16_subnormal_to_f32_body mant)
+        (cond (eqb exp 31)
+            (0x7F800000 + mant * 8192)
+            ((exp + 112) * 2 ^ 23 + mant * 8192))
+
+abbrev pub f16_to_f32_spec : ℕ → ℕ
+f16_to_f32_spec h =
+    ((h / 32768) % 2) * 2 ^ 31 + f16_to_f32_body h

@@ -1,0 +1,233 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.clblast_base.crate.needs use
+    float_bits_to_half_scalar-cast-result-goal, float_bits_to_half_scalar-returns-goal,
+    half_to_float_bits_scalar-returns-goal
+from Rattle.clblast_base.specs use
+    f16_subnormal_norm, f16_subnormal_to_f32_body, f16_to_f32_body, f16_to_f32_spec,
+    f32_abs, f32_bits_to_f16_body, f32_bits_to_f16_spec, f32_exp, f32_mant, f32_sign_bit,
+    norm10_step
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_or_comm, mul-two-pow-bit_or, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, ltb
+from native.List use elements, get_or, lengths, set
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+from Rattle.clblast_base.specs.Properties use
+    bit_and_sign16, bit_and_sign_h16, bit_or_7e00, f16_subnormal_norm_spec,
+    f16_to_f32_body_lt_2p31, f32_body_lt_32768, f32_to_f16_bounded, subnormal_body_lt_1024
+
+pub ruleset default_tactic = (auto, with_elements, elements, lengths)
+
+f2h_body_eq :
+    (bits abs_b exp mant body : ℕ)
+    → bits < 2 ^ 32
+    → abs_b ≡ bit_and bits 0x7FFFFFFF
+    → exp ≡ abs_b / 2 ^ 23
+    → mant ≡ bit_and abs_b 0x007FFFFF
+    → ( (exp < 103 → body ≡ 0)
+      × (103 ≤ exp → exp < 113 → body ≡ bit_or 0x00800000 mant / 2 ^ (126 - exp))
+      × (113 ≤ exp → exp < 143 → body ≡ bit_or (((exp - 112) * 1024) % 2 ^ 32) (mant / 8192))
+      × (143 ≤ exp → 0x7F800000 < abs_b → body ≡ bit_or 0x7E00 (mant / 8192))
+      × (143 ≤ exp → abs_b ≤ 0x7F800000 → body ≡ 0x7C00) )
+    → body ≡ f32_bits_to_f16_body (bits % 2 ^ 31)
+f2h_body_eq bits abs_b exp mant body hbits habs hexp hmant hcases =
+    let habs_mod : abs_b ≡ bits % 2 ^ 31 = habs ∙ bit_and-two-pow-sub-one 31 bits in
+    let hmant_mod : mant ≡ abs_b % 2 ^ 23 = hmant ∙ bit_and-two-pow-sub-one 23 abs_b in
+    let c1 : (exp < 103) ⊎ (103 ≤ exp) = omega in
+    elim c1 [
+        inl h1 ↦ grind only (habs_mod, hexp, h1, hcases.0 h1)
+      | inr h1 ↦
+            let c2 : (exp < 113) ⊎ (113 ≤ exp) = omega in
+            elim c2 [
+                inl h2 ↦
+                    let hor : bit_or 0x00800000 mant ≡ 2 ^ 23 + mant =
+                        mul-two-pow-bit_or 23 1 mant (omega only (hmant_mod)) in
+                    let hb = hcases.1 h1 h2 in
+                    grind only (habs_mod, hexp, hmant_mod, h1, h2, hor, hb)
+              | inr h2 ↦
+                    let c3 : (exp < 143) ⊎ (143 ≤ exp) = omega in
+                    elim c3 [
+                        inl h3 ↦
+                            let hsh : ((exp - 112) * 1024) % 2 ^ 32 ≡ (exp - 112) * 1024 = omega only (h2, h3) in
+                            let hor : bit_or ((exp - 112) * 1024) (mant / 8192) ≡ (exp - 112) * 1024 + mant / 8192 =
+                                mul-two-pow-bit_or 10 (exp - 112) (mant / 8192) (omega only (hmant_mod)) in
+                            let hb = hcases.2 h2 h3 in
+                            grind only (habs_mod, hexp, hmant_mod, h1, h2, h3, hsh, hor, hb)
+                      | inr h3 ↦
+                            let c4 : (0x7F800000 < abs_b) ⊎ (abs_b ≤ 0x7F800000) = omega in
+                            elim c4 [
+                                inl h4 ↦
+                                    let hor = bit_or_7e00 (mant / 8192) (omega only (hmant_mod)) in
+                                    let hb = hcases.3 h3 h4 in
+                                    grind only (habs_mod, hexp, hmant_mod, h1, h2, h3, h4, hor, hb)
+                              | inr h4 ↦
+                                    let hb = hcases.4 h3 h4 in
+                                    grind only (habs_mod, hexp, hmant_mod, h1, h2, h3, h4, hb)
+                            ]
+                    ]
+            ]
+    ]
+
+pub float_bits_to_half_scalar-cast-result {𝓁} : float_bits_to_half_scalar-cast-result-goal {𝓁}
+float_bits_to_half_scalar-cast-result known =
+    let hsign : known.sign.result ≡ (known.args.bits / 2 ^ 31) * 32768 =
+        known.sign.is ∙ bit_and_sign16 known.args.bits known.ranges.bits in
+    let hbody : known.if-exp-lt103.body ≡ f32_bits_to_f16_body (known.args.bits % 2 ^ 31) =
+        f2h_body_eq known.args.bits known.abs_bits.result known.exp.result known.mant.result known.if-exp-lt103.body
+            known.ranges.bits known.abs_bits.is known.exp.is known.mant.is
+            ( (λ h1. elim known.if-exp-lt103.branch [ inl w ↦ w.body-is | inr w ↦ absurd (omega only (h1, w.if-exp-lt103.is)) ])
+            , (λ h1 h2. elim known.if-exp-lt103.branch [ inl w ↦ absurd (omega only (h1, w.if-exp-lt103.is)) | inr w ↦
+                  elim w.if-exp-lt113.branch [ inl w2 ↦
+                      w.body-is ∙ w2.body-is ∙ w2.body.is
+                      ∙ ap (λ sh. bit_or 0x00800000 known.mant.result / 2 ^ sh) w2.shift.is
+                                             | inr w2 ↦ absurd (omega only (h2, w2.if-exp-lt113.is)) ] ])
+            , (λ h2 h3. elim known.if-exp-lt103.branch [ inl w ↦ absurd (omega only (h2, w.if-exp-lt103.is)) | inr w ↦
+                  elim w.if-exp-lt113.branch [ inl w2 ↦ absurd (omega only (h2, w2.if-exp-lt113.is)) | inr w2 ↦
+                  elim w2.if-exp-lt143.branch [ inl w3 ↦ w.body-is ∙ w2.body-is ∙ w3.body-is ∙ w3.body.is
+                                              | inr w3 ↦ absurd (omega only (h3, w3.if-exp-lt143.is)) ] ] ])
+            , (λ h3 h4. elim known.if-exp-lt103.branch [ inl w ↦ absurd (omega only (h3, w.if-exp-lt103.is)) | inr w ↦
+                  elim w.if-exp-lt113.branch [ inl w2 ↦ absurd (omega only (h3, w2.if-exp-lt113.is)) | inr w2 ↦
+                  elim w2.if-exp-lt143.branch [ inl w3 ↦ absurd (omega only (h3, w3.if-exp-lt143.is)) | inr w3 ↦
+                  elim w3.if-abs_bits-gt2139095040.branch [ inl w4 ↦ w.body-is ∙ w2.body-is ∙ w3.body-is ∙ w4.body-is ∙ w4.body.is
+                                                          | inr w4 ↦ absurd (omega only (h4, w4.if-abs_bits-gt2139095040.is)) ] ] ] ])
+            , (λ h3 h4. elim known.if-exp-lt103.branch [ inl w ↦ absurd (omega only (h3, w.if-exp-lt103.is)) | inr w ↦
+                  elim w.if-exp-lt113.branch [ inl w2 ↦ absurd (omega only (h3, w2.if-exp-lt113.is)) | inr w2 ↦
+                  elim w2.if-exp-lt143.branch [ inl w3 ↦ absurd (omega only (h3, w3.if-exp-lt143.is)) | inr w3 ↦
+                  elim w3.if-abs_bits-gt2139095040.branch [ inl w4 ↦ absurd (omega only (h4, w4.if-abs_bits-gt2139095040.is))
+                                                          | inr w4 ↦ w.body-is ∙ w2.body-is ∙ w3.body-is ∙ w4.body-is ] ] ] ]) ) in
+    let hblt : known.if-exp-lt103.body < 32768 =
+        rw hbody (f32_body_lt_32768 (known.args.bits % 2 ^ 31) omega) in
+    let hor : bit_or known.sign.result known.if-exp-lt103.body ≡ f32_bits_to_f16_spec known.args.bits =
+        ap (λ s. bit_or s known.if-exp-lt103.body) hsign
+        ∙ mul-two-pow-bit_or 15 (known.args.bits / 2 ^ 31) known.if-exp-lt103.body hblt
+        ∙ ap (λ b. (known.args.bits / 2 ^ 31) * 32768 + b) hbody in
+    rw hor (f32_to_f16_bounded known.args.bits known.ranges.bits)
+
+pub float_bits_to_half_scalar-returns {𝓁} : float_bits_to_half_scalar-returns-goal {𝓁}
+float_bits_to_half_scalar-returns known =
+    let hsign : known.sign.result ≡ (known.args.bits / 2 ^ 31) * 32768 =
+        known.sign.is ∙ bit_and_sign16 known.args.bits known.ranges.bits in
+    let hbody : known.if-exp-lt103.body ≡ f32_bits_to_f16_body (known.args.bits % 2 ^ 31) =
+        f2h_body_eq known.args.bits known.abs_bits.result known.exp.result known.mant.result known.if-exp-lt103.body
+            known.ranges.bits known.abs_bits.is known.exp.is known.mant.is
+            ( (λ h1. elim known.if-exp-lt103.branch [ inl w ↦ w.body-is | inr w ↦ absurd (omega only (h1, w.if-exp-lt103.is)) ])
+            , (λ h1 h2. elim known.if-exp-lt103.branch [ inl w ↦ absurd (omega only (h1, w.if-exp-lt103.is)) | inr w ↦
+                  elim w.if-exp-lt113.branch [ inl w2 ↦
+                      w.body-is ∙ w2.body-is ∙ w2.body.is
+                      ∙ ap (λ sh. bit_or 0x00800000 known.mant.result / 2 ^ sh) w2.shift.is
+                                             | inr w2 ↦ absurd (omega only (h2, w2.if-exp-lt113.is)) ] ])
+            , (λ h2 h3. elim known.if-exp-lt103.branch [ inl w ↦ absurd (omega only (h2, w.if-exp-lt103.is)) | inr w ↦
+                  elim w.if-exp-lt113.branch [ inl w2 ↦ absurd (omega only (h2, w2.if-exp-lt113.is)) | inr w2 ↦
+                  elim w2.if-exp-lt143.branch [ inl w3 ↦ w.body-is ∙ w2.body-is ∙ w3.body-is ∙ w3.body.is
+                                              | inr w3 ↦ absurd (omega only (h3, w3.if-exp-lt143.is)) ] ] ])
+            , (λ h3 h4. elim known.if-exp-lt103.branch [ inl w ↦ absurd (omega only (h3, w.if-exp-lt103.is)) | inr w ↦
+                  elim w.if-exp-lt113.branch [ inl w2 ↦ absurd (omega only (h3, w2.if-exp-lt113.is)) | inr w2 ↦
+                  elim w2.if-exp-lt143.branch [ inl w3 ↦ absurd (omega only (h3, w3.if-exp-lt143.is)) | inr w3 ↦
+                  elim w3.if-abs_bits-gt2139095040.branch [ inl w4 ↦ w.body-is ∙ w2.body-is ∙ w3.body-is ∙ w4.body-is ∙ w4.body.is
+                                                          | inr w4 ↦ absurd (omega only (h4, w4.if-abs_bits-gt2139095040.is)) ] ] ] ])
+            , (λ h3 h4. elim known.if-exp-lt103.branch [ inl w ↦ absurd (omega only (h3, w.if-exp-lt103.is)) | inr w ↦
+                  elim w.if-exp-lt113.branch [ inl w2 ↦ absurd (omega only (h3, w2.if-exp-lt113.is)) | inr w2 ↦
+                  elim w2.if-exp-lt143.branch [ inl w3 ↦ absurd (omega only (h3, w3.if-exp-lt143.is)) | inr w3 ↦
+                  elim w3.if-abs_bits-gt2139095040.branch [ inl w4 ↦ absurd (omega only (h4, w4.if-abs_bits-gt2139095040.is))
+                                                          | inr w4 ↦ w.body-is ∙ w2.body-is ∙ w3.body-is ∙ w4.body-is ] ] ] ]) ) in
+    let hblt : known.if-exp-lt103.body < 32768 =
+        rw hbody (f32_body_lt_32768 (known.args.bits % 2 ^ 31) omega) in
+    ap (λ s. bit_or s known.if-exp-lt103.body) hsign
+    ∙ mul-two-pow-bit_or 15 (known.args.bits / 2 ^ 31) known.if-exp-lt103.body hblt
+    ∙ ap (λ b. (known.args.bits / 2 ^ 31) * 32768 + b) hbody
+
+pub half_to_float_bits_scalar-returns {𝓁} : half_to_float_bits_scalar-returns-goal {𝓁}
+half_to_float_bits_scalar-returns known =
+    let hv = known.ranges.value in
+    let hh = known.h.is in
+    let hsign : known.sign.result ≡ ((known.args.value / 32768) % 2) * 2 ^ 31 =
+        let ha : bit_and known.h.result 32768 ≡ (known.args.value / 32768) * 32768 =
+            ap (λ x. bit_and x 32768) hh ∙ bit_and_sign_h16 known.args.value hv in
+        let hs = known.sign.is in
+        omega only (hv, ha, hs) in
+    let hexp : known.exp.result ≡ (known.args.value / 1024) % 32 =
+        known.exp.is
+        ∙ ap (λ x. bit_and (x / 1024) 31) hh
+        ∙ bit_and-two-pow-sub-one 5 (known.args.value / 1024) in
+    let hmant : known.mant.result ≡ known.args.value % 1024 =
+        known.mant.is
+        ∙ ap (λ x. bit_and x 1023) hh
+        ∙ bit_and-two-pow-sub-one 10 known.args.value in
+    let hbody : known.if-exp-eq0.body ≡ f16_to_f32_body known.args.value =
+        elim known.if-exp-eq0.branch [
+            inl w0 ↦
+                let he0 : (known.args.value / 1024) % 32 ≡ 0 = sym hexp ∙ w0.if-exp-eq0.is in
+                elim w0.if-mant-eq0.branch [
+                    inl wm0 ↦
+                        let hm0 : known.args.value % 1024 ≡ 0 = sym hmant ∙ wm0.if-mant-eq0.is in
+                        grind only (w0.body-is, wm0.body-is, he0, hm0)
+                  | inr wmp ↦
+                        let hmp : 0 < known.mant.result = omega only (wmp.if-mant-eq0.is) in
+                        let hmlt : known.mant.result < 1024 = omega only (hmant) in
+                        let hs1 : (wmp.if-m-lt4.m, wmp.if-m-lt4.e) ≡ norm10_step 4 256 8 (known.mant.result, 112) =
+                            elim wmp.if-m-lt4.branch [
+                                inl a ↦ grind only (a.if-m-lt4.is, a.m.is, a.e.is, a.m-is, a.e-is, hmlt)
+                              | inr a ↦ grind only (a.if-m-lt4.is, a.m-is, a.e-is)
+                            ] in
+                        let hs2 : (wmp.if-m-lt64.m, wmp.if-m-lt64.e) ≡ norm10_step 64 16 4 (wmp.if-m-lt4.m, wmp.if-m-lt4.e) =
+                            elim wmp.if-m-lt64.branch [
+                                inl a ↦ grind only (a.if-m-lt64.is, a.m.is, a.e.is, a.m-is, a.e-is)
+                              | inr a ↦ grind only (a.if-m-lt64.is, a.m-is, a.e-is)
+                            ] in
+                        let hs3 : (wmp.if-m-lt256.m, wmp.if-m-lt256.e) ≡ norm10_step 256 4 2 (wmp.if-m-lt64.m, wmp.if-m-lt64.e) =
+                            elim wmp.if-m-lt256.branch [
+                                inl a ↦ grind only (a.if-m-lt256.is, a.m.is, a.e.is, a.m-is, a.e-is)
+                              | inr a ↦ grind only (a.if-m-lt256.is, a.m-is, a.e-is)
+                            ] in
+                        let hs4 : (wmp.if-m-lt512.m, wmp.if-m-lt512.e) ≡ norm10_step 512 2 1 (wmp.if-m-lt256.m, wmp.if-m-lt256.e) =
+                            elim wmp.if-m-lt512.branch [
+                                inl a ↦ grind only (a.if-m-lt512.is, a.m.is, a.e.is, a.m-is, a.e-is)
+                              | inr a ↦ grind only (a.if-m-lt512.is, a.m-is, a.e-is)
+                            ] in
+                        let hne : (wmp.if-m-lt512.m, wmp.if-m-lt512.e) ≡ f16_subnormal_norm (known.args.value % 1024) =
+                            grind only (hs1, hs2, hs3, hs4, hmant) in
+                        let ns = f16_subnormal_norm_spec (known.args.value % 1024) (omega only (hmp, hmant)) omega in
+                        let hm_and : bit_and wmp.if-m-lt512.m 511 ≡ wmp.if-m-lt512.m % 512 =
+                            bit_and-two-pow-sub-one 9 wmp.if-m-lt512.m in
+                        let he_mod : (wmp.if-m-lt512.e * 2 ^ 23) % 2 ^ 32 ≡ wmp.if-m-lt512.e * 2 ^ 23 =
+                            grind only (hne, ns) in
+                        let hor : bit_or (wmp.if-m-lt512.e * 2 ^ 23) ((wmp.if-m-lt512.m % 512) * 16384)
+                                  ≡ wmp.if-m-lt512.e * 2 ^ 23 + (wmp.if-m-lt512.m % 512) * 16384 =
+                            mul-two-pow-bit_or 23 wmp.if-m-lt512.e ((wmp.if-m-lt512.m % 512) * 16384) omega in
+                        grind only (w0.body-is, wmp.body-is, wmp.body.is, he0, hmp, hmant, hne, hm_and, he_mod, hor)
+                ]
+          | inr wnz ↦
+                let henz : ¬ ((known.args.value / 1024) % 32 ≡ 0) = λ eq. wnz.if-exp-eq0.is (hexp ∙ eq) in
+                elim wnz.if-exp-eq31.branch [
+                    inl w31 ↦
+                        let he31 : (known.args.value / 1024) % 32 ≡ 31 = sym hexp ∙ w31.if-exp-eq31.is in
+                        let hm_sh : (known.mant.result * 8192) % 2 ^ 32 ≡ (known.args.value % 1024) * 8192 =
+                            omega only (hmant) in
+                        let hor : bit_or (255 * 2 ^ 23) ((known.args.value % 1024) * 8192)
+                                  ≡ 255 * 2 ^ 23 + (known.args.value % 1024) * 8192 =
+                            mul-two-pow-bit_or 23 255 ((known.args.value % 1024) * 8192) omega in
+                        grind only (wnz.body-is, w31.body-is, w31.body.is, he31, hm_sh, hor)
+                  | inr wnorm ↦
+                        let henot31 : ¬ ((known.args.value / 1024) % 32 ≡ 31) =
+                            λ eq. wnorm.if-exp-eq31.is (hexp ∙ eq) in
+                        let he_sh : ((known.exp.result + 112) * 2 ^ 23) % 2 ^ 32 ≡ ((known.args.value / 1024) % 32 + 112) * 2 ^ 23 =
+                            omega only (hexp) in
+                        let hm_sh : (known.mant.result * 8192) % 2 ^ 32 ≡ (known.args.value % 1024) * 8192 =
+                            omega only (hmant) in
+                        let hor : bit_or (((known.args.value / 1024) % 32 + 112) * 2 ^ 23) ((known.args.value % 1024) * 8192)
+                                  ≡ ((known.args.value / 1024) % 32 + 112) * 2 ^ 23 + (known.args.value % 1024) * 8192 =
+                            mul-two-pow-bit_or 23 ((known.args.value / 1024) % 32 + 112) ((known.args.value % 1024) * 8192) omega in
+                        grind only (wnz.body-is, wnorm.body-is, wnorm.body.is, henz, henot31, he_sh, hm_sh, hor)
+                ]
+        ] in
+    let hblt : known.if-exp-eq0.body < 2 ^ 31 =
+        rw hbody (f16_to_f32_body_lt_2p31 known.args.value hv) in
+    ap (λ s. bit_or s known.if-exp-eq0.body) hsign
+    ∙ mul-two-pow-bit_or 31 ((known.args.value / 32768) % 2) known.if-exp-eq0.body hblt
+    ∙ ap (λ b. ((known.args.value / 32768) % 2) * 2 ^ 31 + b) hbody

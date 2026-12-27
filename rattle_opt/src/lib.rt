@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge (`clblast_bridge`) exporting proved scalar (`base`) and
+//! 8-wide AVX2 (`opt`) float32 <-> fp16 batch kernels into `libclblast_rattle.so`.
+
+#[unsafe(no_mangle)]
+pub extern "C" fn clblast_f32_to_f16_base(src: &[u32], dst: &mut [u16])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+{
+    clblast_base::float_to_half_batch_base(src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn clblast_f32_to_f16_opt(src: &[u32], dst: &mut [u16])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+{
+    clblast_opt::float_to_half_batch_opt(src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn clblast_f16_to_f32_base(src: &[u16], dst: &mut [u32])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+{
+    clblast_base::half_to_float_batch_base(src, dst);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn clblast_f16_to_f32_opt(src: &[u16], dst: &mut [u32])
+    requires { length src.now ≡ length dst.old }
+    ensures len { length dst.new ≡ length dst.old }
+{
+    clblast_opt::half_to_float_batch_opt(src, dst);
+}

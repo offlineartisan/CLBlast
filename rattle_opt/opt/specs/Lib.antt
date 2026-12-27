@@ -1,0 +1,7 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Re-export exact Regime A specifications from `clblast_base` (zero duplicates).
+
+pub from Rattle.clblast_base.specs use
+    f16_subnormal_norm, f16_subnormal_to_f32_body, f16_to_f32_body, f16_to_f32_spec,
+    f32_abs, f32_bits_to_f16_body, f32_bits_to_f16_spec, f32_exp, f32_mant, f32_sign_bit,
+    norm10_step
